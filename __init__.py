@@ -34,13 +34,13 @@ class ApplyRemoteModel(foo.Operator):
         label, whether it shows in the operator browser, etc).
         """
         return foo.OperatorConfig(
-            name="apply-remote-model",  # Must match what's in fiftyone.yml
-            label="Run YOLO model with cloud-backed weights",
-            description="Run inference with a YOLOv8 model on the current view using remotely stored weights",
+            name="apply-remote-ultralytics-model",  # Must match what's in fiftyone.yml
+            label="Run Ultralytics Model Inference",
+            description="Run inference with an Ultralytics YOLO model (v8, v10, v11) on the current view using remotely stored weights",
             icon="input",           # Material UI icon, or path to custom icon
             allow_immediate_execution=True,
             allow_delegated_execution=True,
-            default_choice_to_delegated=False,
+            default_choice_to_delegated=True,
         )
 
     def resolve_placement(self, ctx):
@@ -51,7 +51,7 @@ class ApplyRemoteModel(foo.Operator):
         return types.Placement(
             types.Places.SAMPLES_GRID_SECONDARY_ACTIONS,
             types.Button(
-                label="Apply YOLO model",
+                label="Apply Ultralytics model",
                 icon="input",
                 prompt=True,  # always show the operator's input prompt
             ),
@@ -64,19 +64,26 @@ class ApplyRemoteModel(foo.Operator):
         """
         inputs = types.Object()
         
+        inputs.view_target(ctx)
+
         inputs.str(
             'det_field',
             required=True,
             label='Detections field',
         )
 
-        # 1) Local filepath to existing YOLOv8 model weights
-        inputs.str(
+        # 1) File input for YOLO model weights
+        file_explorer = types.FileExplorerView(
+            choose_dir=False,
+            button_label="Choose Ultralytics model file",
+            default_path="gs://voxel51-test/sid/models/",
+        )
+        inputs.file(
             "weights_path",
-            default='gs://voxel51-demo-fiftyone-ai/yolo/yolov8n_finetuned.pt',
             required=True,
-            description="Filepath to the YOLOv8 *.pt weights file",
-            label="YOLOv8 weights",
+            label="Model weights file",
+            description="Choose Ultralytics YOLO *.pt weights file (v8, v10, or v11)",
+            view=file_explorer,
         )
 
         # 2) CUDA target device
@@ -90,7 +97,7 @@ class ApplyRemoteModel(foo.Operator):
 
         return types.Property(
             inputs,
-            view=types.View(label="Run inference YOLOv8"),
+            view=types.View(label="Run YOLO Inference"),
         )
 
     def execute(self, ctx):
@@ -100,12 +107,18 @@ class ApplyRemoteModel(foo.Operator):
         from ultralytics import YOLO
 
         det_field = ctx.params["det_field"]
-        weights_path = ctx.params["weights_path"]
+        weights_path_input = ctx.params["weights_path"]
         target_device_index = ctx.params["target_device_index"]
 
-        dataset = ctx.dataset
+        target_view = ctx.target_view()
 
-        # --- Step 1: Verify the weights_path is YOLOv8 ---
+        # Extract the actual file path from the file input dict
+        if isinstance(weights_path_input, dict):
+            weights_path = weights_path_input.get("absolute_path") or weights_path_input.get("path")
+        else:
+            weights_path = weights_path_input
+
+        # --- Step 1: Load the YOLO model weights ---
         local_weights_path = os.path.join(MODEL_ROOT, os.path.basename(weights_path))
         fos.copy_file(weights_path, local_weights_path)
         #model = self._try_load_model(local_weights_path)
@@ -117,14 +130,22 @@ class ApplyRemoteModel(foo.Operator):
         ctx.log(f"Number of CUDA devices found: {cuda_device_count}")
 
         model = YOLO(local_weights_path)
-        
-        if cuda_device_count > 1 and target_device_index <= cuda_device_count:
+
+        if cuda_device_count == 0:
+            # No GPU available, use CPU
+            ctx.log("No CUDA devices found, using CPU")
+            model.to("cpu")
+        elif cuda_device_count > 1 and target_device_index < cuda_device_count:
+            # Multiple GPUs available, use specified device
             target_device = f"cuda:{target_device_index}"
             model.to(target_device)
+            ctx.log(f"Using CUDA device: {target_device}")
         else:
+            # Use default GPU
             model.to("cuda:0")
+            ctx.log("Using CUDA device: cuda:0")
 
-        ctx.dataset.apply_model(model, label_field=det_field)
+        target_view.apply_model(model, label_field=det_field)
 
         print("Ending inference")
 
